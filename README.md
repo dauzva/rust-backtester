@@ -7,18 +7,21 @@ Nothing needs to be installed: not Python, not Rust.
 
 Double-click **`run.bat`**. After about 10 seconds the report opens in your browser.
 
-The price data is not in this folder (11 GB). `settings.ini` points to it:
+The price data is not in this repository (11 GB). The `data` folder is here, but empty: copy the `.dat` files into
+it before the first run.
 
 ```
-data = D:\3dari\Desktop\dual_ma_share_20261001\dual_ma_rust\data
+data\1440min\   daily bars,    one file per market, for example A_OHLCV_@AD_minutes_1440_1703-1557.dat
+data\1min\      1-minute bars, one file per market, for example A_OHLCV_@AD_minutes_1_1703-1557.dat
 ```
 
-If you move the data or use another computer, change that line. The folder must contain `1440min` (daily bars) and
-`1min` (1-minute bars).
+To keep the data somewhere else, change the `data = data` line in `settings.ini` to that folder. It must contain
+`1440min` and `1min` in the same way.
 
 ## What you get
 
-Each run makes a new folder, `results\run_001`, `run_002` and so on. Nothing is overwritten.
+Each run makes a new folder, `results\run_001`, `run_002` and so on. Nothing is overwritten. The `results` folder is
+not part of the repository; it is created on the first run.
 
 | File | Contents |
 |---|---|
