@@ -1,0 +1,22 @@
+[package]
+name = "rust-backtester"
+version = "1.0.0"
+edition = "2021"
+description = "Runs Python-format trading strategies on daily futures data, without Python"
+
+# The library and the program keep the short name, so the code and backtest.exe stay as they were.
+[lib]
+name = "backtest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "backtest"
+path = "src/main.rs"
+
+# No dependencies: builds offline with the standard library only.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,355 @@
+//! `backtest`: runs the strategies of the `strategies` folder on the markets of the data folder.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use backtest::harness::{build_grid, parse_grid, parse_params, sweep};
+use backtest::local_quant::translate::{translate_dir, PyStrategy};
+use backtest::markets::{self, MarketFile};
+use backtest::numeric::sharpe;
+use backtest::output;
+use backtest::portfolio::{exec_config, market_capital, run_all};
+use backtest::settings::{parse_args, Settings};
+use backtest::strategy::Strategy;
+use backtest::time::iso_date;
+
+const HELP: &str = "\
+backtest - runs the strategies in the strategies folder on real daily futures data
+
+  backtest run       every strategy on every market; writes a report to results\\run_NNN
+  backtest sweep     one strategy, many parameter values; writes results\\sweep_NNN\\sweep.csv
+  backtest list      the strategies, their parameters and grids
+  backtest markets   the markets, their dates and costs, and which are left out and why
+
+Options (they override settings.ini for one run; settings.ini explains each of them)
+  --strategy NAME[,NAME]     part of a name is enough if only one strategy matches
+  --market SYM[,SYM]         with or without the @
+  --from DATE  --to DATE     YYYY-MM-DD, both included
+  --minute-bars yes|no       use 1-minute bars on days where stop and target were both hit
+  --cost-multiplier X        0 = no costs, 2 = twice the costs
+  --warmup-bars N   --split DATE,DATE   --threads N
+  --data DIR   --strategies DIR   --costs FILE   --results DIR   --settings FILE
+
+run only
+  --params \"n=15,z=1.2\"      change parameters of the one strategy chosen with --strategy
+  --open yes                 open the report when done
+sweep only
+  --grid \"n=5:20:5;z=1|1.5\"  values to try (start:end:step, or a list with |); the others keep their default
+                             without --grid: the whole grid written in the strategy file
+
+Examples
+  backtest run --strategy mon_fri --from 2017-01-01
+  backtest sweep --strategy mon_fri --to 2016-12-31
+  backtest sweep --strategy high_atr --market ES,GC --grid \"n=5:20:5\"
+";
+
+type Options = BTreeMap<String, String>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match command(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("\nerror: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn command(args: &[String]) -> Result<(), String> {
+    let name = args.first().map(String::as_str).unwrap_or("help");
+    if matches!(name, "help" | "-h" | "--help" | "/?") || args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", HELP);
+        return Ok(());
+    }
+    let extra: &[&str] = match name {
+        "run" => &["settings", "params", "open"],
+        "sweep" => &["settings", "grid"],
+        "list" | "markets" => &["settings"],
+        _ => return Err(format!("unknown command '{}' (run, sweep, list, markets, help)", name)),
+    };
+    let mut o = parse_args(&args[1..], extra)?;
+    let special: Options = extra.iter().filter_map(|k| o.remove_entry(*k)).collect();
+    let s = Settings::load(&settings_file(special.get("settings"))?, &o)?;
+    match name {
+        "run" => run(&s, &special),
+        "sweep" => sweep_command(&s, &special),
+        "list" => list(&s),
+        _ => list_markets(&s),
+    }
+}
+
+/// `--settings FILE`, else settings.ini next to the program, else in the current folder.
+fn settings_file(given: Option<&String>) -> Result<PathBuf, String> {
+    if let Some(p) = given {
+        return Ok(PathBuf::from(p));
+    }
+    let near = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("settings.ini")));
+    [near, Some(PathBuf::from("settings.ini"))].into_iter().flatten().find(|p| p.exists()).ok_or_else(|| "settings.ini not found next to backtest.exe or in the current folder".into())
+}
+
+/// The strategies selected in the settings. Files that cannot be used are reported, not ignored silently.
+fn strategies(s: &Settings) -> Result<Vec<PyStrategy>, String> {
+    let (mut all, mut errors) = translate_dir(&s.strategies)?;
+    all.retain(|x| defaults(x).map_err(|e| errors.push(e)).is_ok());
+    for e in &errors {
+        eprintln!("WARNING, strategy file left out: {}", e);
+    }
+    if all.is_empty() {
+        return Err(format!("no usable strategy file (*.py) in {}", s.strategies.display()));
+    }
+    if s.run.is_empty() {
+        return Ok(all);
+    }
+    let names: Vec<&str> = all.iter().map(Strategy::name).collect();
+    let mut keep: Vec<&str> = Vec::new();
+    for want in &s.run {
+        let w = want.to_ascii_lowercase();
+        let w = w.strip_prefix("strat_gen_").unwrap_or(&w).trim_end_matches(".py");
+        // the exact name, else names that start with it, else names that contain it
+        let matching = |test: fn(&str, &str) -> bool| names.iter().copied().filter(|n| test(&n.to_ascii_lowercase(), w)).collect::<Vec<_>>();
+        let hits = [matching(|n, w| n == w), matching(|n, w| n.starts_with(w)), matching(|n, w| n.contains(w))].into_iter().find(|h| !h.is_empty()).unwrap_or_default();
+        match hits[..] {
+            [one] => keep.push(one),
+            [] => return Err(format!("no strategy matches '{}'. Strategies:\n  {}", want, names.join("\n  "))),
+            _ => return Err(format!("'{}' matches more than one strategy:\n  {}", want, hits.join("\n  "))),
+        }
+    }
+    all.retain(|x| keep.contains(&Strategy::name(x)));
+    Ok(all)
+}
+
+/// `name=value, ...` of a parameter list.
+fn show_params(s: &PyStrategy, v: &[f64]) -> String {
+    s.param_names().iter().zip(v).map(|(n, x)| format!("{}={}", n, x)).collect::<Vec<_>>().join(", ")
+}
+
+/// Default parameters, checked against the file's own `validate`.
+fn defaults(s: &PyStrategy) -> Result<Vec<f64>, String> {
+    let v = s.to_values(&s.default_params());
+    s.from_values(&v).map_err(|e| format!("{}: not usable with its default parameters: {}", Strategy::name(s), e))?;
+    Ok(v)
+}
+
+/// "1 market", "45 markets"
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", n, if n == 1 { one } else { many })
+}
+
+fn run(s: &Settings, special: &Options) -> Result<(), String> {
+    let t0 = Instant::now();
+    let open = match special.get("open").map(String::as_str) {
+        None | Some("no") => false,
+        Some("yes") => true,
+        Some(v) => return Err(format!("--open: expected yes or no, got '{}'", v)),
+    };
+    let list = strategies(s)?;
+    let mut chosen: Vec<(PyStrategy, Vec<f64>)> = Vec::new();
+    if special.contains_key("params") && list.len() != 1 {
+        return Err("--params needs one strategy: add --strategy NAME".into());
+    }
+    for x in list {
+        let mut v = defaults(&x)?;
+        if let Some(t) = special.get("params") {
+            v = parse_params(t, x.param_names(), &v)?;
+            x.from_values(&v).map_err(|e| format!("--params: {}", e))?;
+        }
+        chosen.push((x, v));
+    }
+    let files = markets::find(s)?;
+    eprintln!("{} on {}", count(chosen.len(), "strategy", "strategies"), count(files.len(), "market", "markets"));
+    let finished = AtomicUsize::new(0);
+    let r = run_all(&files, &chosen, s, |_| {
+        eprint!("\r  {} of {} done", finished.fetch_add(1, Ordering::Relaxed) + 1, files.len());
+        let _ = std::io::stderr().flush();
+    })?;
+    eprintln!("   ({:.1} s)\n", t0.elapsed().as_secs_f64());
+
+    let names: Vec<String> = chosen.iter().map(|(x, _)| Strategy::name(x).to_string()).collect();
+    let (periods, rows) = output::summary(&r, &names, &s.split);
+    let shown: Vec<&output::Row> = rows.iter().enumerate().filter(|(i, _)| names.len() > 1 || *i != 1).map(|x| x.1).collect();
+    print!("{}", output::console_table(&periods, &shown));
+    println!("\n{} traded, {} to {}.", count(r.markets.len(), "market", "markets"), iso_date(r.days[0]), iso_date(*r.days.last().unwrap()));
+    let without: Vec<&str> = r.markets.iter().filter(|m| !m.has_minute).map(|m| m.symbol.as_str()).collect();
+    let mut notes = vec![
+        format!("Costs: costs.csv x {}, charged on every entry and exit.", s.cost_multiplier),
+        format!("The first {} daily bars of every market are used only to warm up the indicators.", s.warmup_bars),
+    ];
+    if !without.is_empty() {
+        let w = format!("No 1-minute bars used for {}: when stop and target were both hit on the same day, the order is assumed from the daily bar.", if without.len() == r.markets.len() { "any market".to_string() } else { without.join(", ") });
+        println!("{}", w);
+        notes.push(w);
+    }
+    if !r.skipped.is_empty() {
+        println!("\nLeft out:");
+        for (m, why) in &r.skipped {
+            println!("  {:<14} {}", m, why);
+        }
+    }
+    let dir = output::new_folder(&s.results, "run")?;
+    output::write_csvs(&dir, &r, &names, &periods, &rows)?;
+    let descriptions: Vec<String> = chosen.iter().map(|(x, _)| x.description().to_string()).collect();
+    let params: Vec<String> = chosen.iter().map(|(x, v)| show_params(x, v)).collect();
+    let report = dir.join("report.html");
+    output::write_report(&report, &r, &output::Info { names: &names, descriptions: &descriptions, params: &params, notes: &notes }, &periods, &rows)?;
+    println!("\nReport: {}", report.display());
+    if open {
+        // `start` with an empty title opens the file with the default browser
+        let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(&report).status();
+    }
+    if r.errors {
+        return Err("some data files could not be read (see 'Left out' above); the results cover the other markets".into());
+    }
+    Ok(())
+}
+
+/// What a sweep keeps of one run on one market.
+#[derive(Clone, Copy, Default)]
+struct Score {
+    sharpe: f64,
+    trades: u32,
+    pnl: f64,
+    drawdown: f64,
+}
+
+fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
+    let list = strategies(s)?;
+    let [x] = &list[..] else {
+        return Err("sweep needs one strategy: add --strategy NAME (backtest list shows them)".into());
+    };
+    let default = defaults(x)?;
+    let mut axes = x.default_grid();
+    if let Some(t) = special.get("grid") {
+        let given = parse_grid(t, x.param_names())?;
+        for (a, v) in axes.iter_mut().zip(&default) {
+            a.values = given.iter().find(|g| g.name == a.name).map(|g| g.values.clone()).unwrap_or_else(|| vec![*v]);
+        }
+    }
+    let (grid, rejected) = build_grid(x, &axes);
+    if grid.is_empty() {
+        return Err("no valid parameter set in the grid".into());
+    }
+    let files = markets::find(s)?;
+    eprintln!("{}: {} on {}", Strategy::name(x), count(grid.len(), "parameter set", "parameter sets"), count(files.len(), "market", "markets"));
+    if rejected > 0 {
+        eprintln!("  ({} more rejected by the strategy's own validate)", rejected);
+    }
+    let t0 = Instant::now();
+    // (sum of the Sharpe ratios, markets with a positive one, trades) per parameter set
+    let mut total = vec![(0.0f64, 0u32, 0u64); grid.len()];
+    let mut last: Vec<Score> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    for (k, f) in files.iter().enumerate() {
+        let m = match markets::load(f, s, true)? {
+            Ok(m) => m,
+            Err(why) => {
+                eprintln!("\r  left out: {:<14} {}", f.symbol, why);
+                continue;
+            }
+        };
+        let d = &m.data;
+        // capital of every calendar day, as in `run`: the Sharpe ratio is that of the returns, as in by_market.csv
+        let first = d.day_of_bar()[m.start] as usize;
+        let mut cap = vec![f64::NAN; d.days().len()];
+        for i in (m.start..d.n()).rev() {
+            cap[d.day_of_bar()[i] as usize] = market_capital(d, i);
+        }
+        let (scores, _) = sweep(x, d, &grid, &exec_config(&m), s.threads, |st, daily| {
+            let r: Vec<f64> = daily[first..].iter().zip(&cap[first..]).map(|(p, c)| p / c).collect();
+            Score { sharpe: sharpe(&r, &mut Vec::new()), trades: st.trades, pnl: st.total_pnl, drawdown: st.max_drawdown }
+        });
+        for (t, x) in total.iter_mut().zip(&scores) {
+            t.0 += x.sharpe;
+            t.1 += (x.sharpe > 0.0) as u32;
+            t.2 += x.trades as u64;
+        }
+        last = scores;
+        used.push(m.symbol.clone());
+        eprint!("\r  {} of {} done ({:.0} s)", k + 1, files.len(), t0.elapsed().as_secs_f64());
+        let _ = std::io::stderr().flush();
+    }
+    eprintln!("\n");
+    if used.is_empty() {
+        return Err("no market could be traded".into());
+    }
+    let n = used.len() as f64;
+    let mut order: Vec<usize> = (0..grid.len()).collect();
+    order.sort_by(|&a, &b| total[b].0.total_cmp(&total[a].0).then(a.cmp(&b)));
+
+    let single = used.len() == 1;
+    let mut csv = format!("{},mean_sharpe,markets_up,trades{}\n", x.param_names().join(","), if single { ",total_pnl,max_drawdown" } else { "" });
+    for &k in &order {
+        let v: Vec<String> = x.to_values(&grid[k]).iter().map(|v| v.to_string()).collect();
+        csv += &format!("{},{:.4},{},{}", v.join(","), total[k].0 / n, total[k].1, total[k].2);
+        if single {
+            csv += &format!(",{:.2},{:.2}", last[k].pnl, last[k].drawdown);
+        }
+        csv.push('\n');
+    }
+    let dir = output::new_folder(&s.results, "sweep")?;
+    output::write(&dir.join("sweep.csv"), &csv)?;
+    let line = |k: usize| format!("{:>7.3}  {:>7}  {:>8}   {}", total[k].0 / n, format!("{}/{}", total[k].1, used.len()), total[k].2, show_params(x, &x.to_values(&grid[k])));
+    if single {
+        println!("Sharpe ratio on {} (the same figure as in by_market.csv of a run)\n", used[0]);
+    } else {
+        println!("Sharpe = average of the Sharpe ratios of the {} single markets (those in by_market.csv of a run).\nIt is lower than the Sharpe ratio of the portfolio that 'run' shows, because markets offset each other there.\n", used.len());
+    }
+    println!(" Sharpe  mkts up    trades   parameters");
+    for &k in order.iter().take(10) {
+        println!("{}", line(k));
+    }
+    match order.iter().position(|&k| x.to_values(&grid[k]) == default) {
+        Some(rank) => println!("\ndefault parameters: rank {} of {}\n{}", rank + 1, grid.len(), line(order[rank])),
+        None => println!("\n(the default parameters are not in this grid)"),
+    }
+    let up = total.iter().filter(|t| t.0 > 0.0).count();
+    println!("\nWhole grid: median {:.3}, {:.0}% of the parameter sets above 0.", total[order[order.len() / 2]].0 / n, 100.0 * up as f64 / grid.len() as f64);
+    println!("The best of {} tries looks better than it is. Judge it on dates that the sweep did not use (--to here, --from in run).", grid.len());
+    println!("\nAll results: {}", dir.join("sweep.csv").display());
+    Ok(())
+}
+
+fn list(s: &Settings) -> Result<(), String> {
+    for x in strategies(s)? {
+        let f = &x.info.framework;
+        let pct = |v: f64| if v > 0.0 { format!("{}%", (v * 1e4).round() / 1e2) } else { "none".into() };
+        let (grid, _) = build_grid(&x, &x.default_grid());
+        println!("{}\n  {}", Strategy::name(&x), x.description());
+        println!("  stop {}, target {}, risk per trade {}", pct(f.stop_pct), pct(f.target_pct), pct(f.risk_per_trade));
+        println!("  parameters: {}", show_params(&x, &defaults(&x)?));
+        println!("  grid ({} sets): {}", grid.len(), x.default_grid().iter().map(|a| format!("{}={}", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join("|"))).collect::<Vec<_>>().join("; "));
+        if !x.program.unused.is_empty() {
+            println!("  note: {} has no effect (the file never uses it for a signal)", x.program.unused.join(", "));
+        }
+        for w in x.program.warnings(&grid.iter().map(|p| x.to_values(p)).collect::<Vec<_>>()) {
+            println!("  note: {}", w);
+        }
+        println!();
+    }
+    Ok(())
+}
+
+fn list_markets(s: &Settings) -> Result<(), String> {
+    let files = markets::find(s)?;
+    println!("{:<14} {:<34} {:<24} {:>10}  {:<6}  status", "symbol", "name", "trading period", "cost/fill", "1-min");
+    let mut used = 0;
+    let has = |f: &MarketFile| if f.minute.is_some() { "yes" } else { "no" };
+    for f in &files {
+        let cost = f.cost.map_or("-".to_string(), |c| format!("{:.2}", c));
+        match markets::load(f, s, false) {
+            Ok(Ok(m)) => {
+                used += 1;
+                let d = &m.data.daily.ts;
+                println!("{:<14} {:<34} {} - {}  {:>10}  {:<6}  used", f.symbol, m.description, iso_date(d[m.start]), iso_date(d[d.len() - 1]), cost, has(f));
+            }
+            Ok(Err(why)) => println!("{:<14} {:<34} {:<24} {:>10}  {:<6}  LEFT OUT: {}", f.symbol, "", "", cost, has(f), why),
+            Err(e) => println!("{:<14} {:<34} {:<24} {:>10}  {:<6}  ERROR: {}", f.symbol, "", "", cost, has(f), e),
+        }
+    }
+    println!("\n{} of {} markets are used. Costs are per contract per fill, in the currency of the market.", used, files.len());
+    Ok(())
+}

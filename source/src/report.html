@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backtest report</title>
+<style>
+:root { color-scheme: light dark;
+  --bg:#f7f7f5; --card:#ffffff; --ink:#1d1d1b; --soft:#5f5e5a; --line:#e2e1dc; --grid:#ecebe7;
+  --c0:#257de0; --c1:#f47230; --c2:#00b894; --c3:#f2a600; --c4:#ee7fac; --c5:#008a17; --c6:#6a4ce2; --c7:#ec4647;
+  --pos:37,125,224; --neg:236,70,71; }
+@media (prefers-color-scheme: dark) { :root {
+  --bg:#161615; --card:#1f1f1e; --ink:#ecebe6; --soft:#a3a29c; --line:#363532; --grid:#2b2a28;
+  --c0:#338ced; --c1:#e76624; --c2:#00a888; --c3:#d28e05; --c4:#e24d8b; --c5:#0aac23; --c6:#9887ef; --c7:#eb6263;
+  --pos:51,140,237; --neg:235,98,99; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui,"Segoe UI",sans-serif; }
+main { max-width:1180px; margin:0 auto; padding:32px 20px 60px; }
+h1 { font-size:26px; margin:0 0 4px; } h2 { font-size:18px; margin:0 0 4px; }
+p { margin:4px 0 12px; max-width:75ch; } .soft { color:var(--soft); }
+section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:18px 20px; margin-top:18px; }
+.scroll { overflow-x:auto; }
+table { border-collapse:collapse; font-size:13.5px; font-variant-numeric:tabular-nums; width:100%; }
+th,td { padding:6px 9px; text-align:right; border-bottom:1px solid var(--grid); white-space:nowrap; }
+th { color:var(--soft); font-weight:600; vertical-align:bottom; white-space:normal; min-width:64px; }
+th:first-child,td:first-child { text-align:left; } tr.total td { font-weight:650; } tr.gap td { border-top:2px solid var(--line); }
+td.heat { border:1px solid var(--card); text-align:center; }
+.sticky td:first-child,.sticky th:first-child { position:sticky; left:0; background:var(--card); z-index:1; }
+.key { display:inline-block; width:14px; height:3px; border-radius:2px; vertical-align:middle; margin-right:7px; }
+#legend { display:flex; flex-wrap:wrap; gap:4px 6px; margin:6px 0 8px; }
+#legend button { font:inherit; font-size:13px; color:var(--ink); background:none; border:1px solid transparent; border-radius:6px; padding:3px 8px; cursor:pointer; }
+#legend button:hover,#legend button[aria-pressed=true] { border-color:var(--line); background:var(--bg); }
+#legend button:focus-visible { outline:2px solid var(--c0); }
+#plot { position:relative; } svg { display:block; width:100%; height:auto; touch-action:pan-y; }
+svg text { fill:var(--soft); font-size:12px; font-variant-numeric:tabular-nums; }
+#tip { position:absolute; top:8px; pointer-events:none; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font-size:12.5px; box-shadow:0 3px 12px rgba(0,0,0,.14); display:none; white-space:nowrap; }
+#tip b { float:right; margin-left:16px; font-variant-numeric:tabular-nums; }
+dl { margin:8px 0 0; } dt { font-weight:650; margin-top:10px; } dd { margin:0; color:var(--soft); overflow-wrap:anywhere; }
+ul { margin:8px 0 0; padding-left:20px; } li { margin:3px 0; }
+</style>
+</head>
+<body><main>
+<h1>Backtest report</h1>
+<p class="soft" id="sub"></p>
+<section><h2>Summary</h2>
+<p class="soft">Sharpe ratio: average daily return divided by its variation, per year, after costs. Around 0 means no result; a figure that holds up in every period means more than one high figure.</p>
+<div class="scroll"><table class="sticky" id="summary"></table></div></section>
+<section><h2>Cumulative return</h2>
+<p class="soft">Sum of the daily returns in % of capital, not compounded. Click a name to single it out.</p>
+<div id="legend"></div><div id="plot"><svg id="chart" role="img" aria-label="Cumulative return per strategy"></svg><div id="tip"></div></div></section>
+<section><h2>Return per year, % of capital</h2><div class="scroll"><table class="sticky" id="years"></table></div></section>
+<section><h2>Sharpe ratio per market</h2>
+<p class="soft">Blue = positive, red = negative, full colour at 1 and above. With this many cells some are high by luck: do not pick single markets from this table.</p>
+<div class="scroll"><table class="sticky" id="markets"></table></div></section>
+<section><h2>Strategies</h2><dl id="strategies"></dl></section>
+<section><h2>How the figures are made</h2><ul id="notes">
+<li>Signals are computed at a day's close and traded at the next open. Stops and targets are percentages of the entry price and work during the day.</li>
+<li>Capital per market: twice the value of one contract, at least 100,000. Position: 1 to 5 contracts, sized by the strategy's risk per trade. Because the capital is large compared with the position, returns and drawdowns are small; trading with less capital would scale both, not the Sharpe ratio.</li>
+<li>A strategy's return is the average over all markets that had data at the time. Profits in different currencies are never added up; only the per-market figures in by_market.csv are in currency.</li>
+<li>"Buy and hold" is one contract long in every market, all the time, without costs.</li>
+</ul></section>
+<section id="skipbox"><h2>Markets left out</h2><ul id="skipped"></ul></section>
+</main>
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id), K = D.names.length;
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const f = (x, d = 2) => x == null ? "" : (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "\u2212");
+const color = i => i === K ? "var(--ink)" : i === K + 1 ? "var(--soft)" : i < 8 ? `var(--c${i})` : "var(--soft)";
+const label = i => i === K ? "All strategies" : i === K + 1 ? "Buy and hold" : D.names[i];
+const key = i => { const k = el("span", null, "key"); k.style.background = color(i); if (i === K + 1) k.style.background = "repeating-linear-gradient(90deg,var(--soft) 0 4px,transparent 4px 7px)"; return k; };
+const row = (t, cells, tag = "td") => { const r = el("tr"); cells.forEach(c => r.append(c instanceof Node ? c : el(tag, c))); t.append(r); return r; };
+const named = i => { const c = el("td"); c.append(key(i), label(i)); return c; };
+const heat = (x, full, d) => { const c = el("td", f(x, d), "heat"); if (x != null) c.style.background = `rgba(var(${x >= 0 ? "--pos" : "--neg"}),${(Math.min(1, Math.abs(x) / full) * 0.6).toFixed(3)})`; return c; };
+const wrap = s => s.replace(/_/g, "_\u200b");
+
+$("sub").textContent = `${K} ${K === 1 ? "strategy" : "strategies"} on ${D.markets.length} ${D.markets.length === 1 ? "market" : "markets"}, ${D.first} to ${D.last}`;
+
+row($("summary"), ["", "Sharpe, whole period", ...(D.periods.length > 1 ? D.periods.map(p => "Sharpe " + p.replaceAll("-", "\u2011")) : []), "return % per year", "volatility % per year", "largest drawdown %", "trades", "winning trades %", "average days held", "markets above 0 %"], "th");
+D.rows.forEach((r, i) => {
+  const s = D.periods.length > 1 ? r.sharpe : r.sharpe.slice(0, 1), v = r.v;
+  const t = row($("summary"), [named(i), ...s.map(x => f(x)), f(v[0]), f(v[1]), f(v[2]), v[3] == null ? "" : v[3].toLocaleString("en-US"), f(v[4], 0), f(v[5], 1), f(v[6], 0)]);
+  if (i === K) t.className = "total gap";
+});
+
+row($("years"), ["", ...D.names.map(wrap), "All strategies", "Buy and hold"], "th");
+const ymax = Math.max(0.5, ...D.yearly.slice(0, K).flat().map(Math.abs));
+D.years.forEach((y, k) => row($("years"), [y, ...D.yearly.map((v, i) => i === K + 1 ? f(v[k]) : heat(v[k], ymax))]));
+
+row($("markets"), ["", ...D.names.map(wrap), "Buy and hold"], "th");
+D.markets.forEach(m => { const c = el("td", m.s); c.title = m.d; c.append(el("span", "  " + m.d.replace(/ (Custom )?Continuous Contract.*/, "").replace(/ Continuous.*/, ""), "soft")); row($("markets"), [c, ...m.v.map((x, i) => i === K ? f(x) : heat(x, 1))]); });
+
+D.names.forEach((n, i) => $("strategies").append(el("dt", n), el("dd", D.desc[i]), el("dd", "Parameters: " + D.params[i])));
+D.notes.forEach(n => $("notes").append(el("li", n)));
+if (D.skipped.length) D.skipped.forEach(([m, w]) => $("skipped").append(el("li", `${m}: ${w}`))); else $("skipbox").remove();
+
+// chart
+const order = [K + 1, ...D.names.map((_, i) => i), K];
+let picked = null, hover = null;
+D.curves.forEach((_, i) => { const b = el("button"); b.append(key(i), label(i)); b.setAttribute("aria-pressed", "false"); b.onclick = () => { picked = picked === i ? null : i; [...$("legend").children].forEach((c, j) => c.setAttribute("aria-pressed", String(picked === j))); draw(); }; $("legend").append(b); });
+const NS = "http://www.w3.org/2000/svg", svg = $("chart");
+const add = (tag, a, text) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; svg.append(e); return e; };
+const n = D.months.length, all = D.curves.flat().concat(0);
+let lo = Math.min(...all), hi = Math.max(...all); if (hi - lo < 0.1) hi = lo + 0.1;
+const raw = (hi - lo) / 8, p10 = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map(x => x * p10).find(x => x >= raw);
+lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+let W, H, X, Y; const L = 46, R = 14, T = 10, B = 26;
+function draw() {
+  W = Math.max(320, $("plot").clientWidth); H = Math.min(440, Math.max(260, W * 0.42));
+  X = i => L + (W - L - R) * (n > 1 ? i / (n - 1) : 0.5); Y = v => T + (H - T - B) * (hi - v) / (hi - lo);
+  svg.replaceChildren(); svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  for (let v = lo; v <= hi + step / 2; v += step) { add("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: Math.abs(v) < step / 2 ? "var(--soft)" : "var(--grid)" }); add("text", { x: L - 7, y: Y(v) + 4, "text-anchor": "end" }, f(v, step < 0.1 ? 2 : step < 1 ? 1 : 0) + "%"); }
+  const yrs = D.months.map((m, i) => [m, i]).filter(([m, i]) => m.endsWith("-01")), every = Math.ceil(yrs.length / ((W - L - R) / 56)) || 1;
+  yrs.forEach(([m, i], k) => { if (k % every === 0 && X(i) < W - R - 12) add("text", { x: X(i), y: H - 8, "text-anchor": "middle" }, m.slice(0, 4)); });
+  order.forEach(i => { const on = picked == null || picked === i; add("polyline", { points: D.curves[i].map((v, k) => `${X(k).toFixed(1)},${Y(v).toFixed(1)}`).join(" "), fill: "none", stroke: color(i), "stroke-width": i === K || picked === i ? 2.8 : 1.8, "stroke-linejoin": "round", "stroke-dasharray": i === K + 1 ? "5 4" : "none", opacity: on ? 1 : 0.15 }); });
+  hover = add("line", { x1: 0, x2: 0, y1: T, y2: H - B, stroke: "var(--soft)", visibility: "hidden" });
+}
+svg.addEventListener("pointermove", e => {
+  const b = svg.getBoundingClientRect(), k = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - b.left) * W / b.width - L) / (W - L - R) * (n - 1)))), x = X(k), tip = $("tip");
+  hover.setAttribute("x1", x); hover.setAttribute("x2", x); hover.setAttribute("visibility", "visible");
+  tip.replaceChildren(el("div", D.months[k], "soft"));
+  D.curves.map((c, i) => [c[k], i]).filter(([, i]) => picked == null || i === picked).sort((a, b) => b[0] - a[0]).forEach(([v, i]) => { const r = el("div"); r.append(key(i), label(i), el("b", f(v) + "%")); tip.append(r); });
+  tip.style.display = "block"; tip.style.left = (x < W / 2 ? x + 14 : x - 14 - tip.offsetWidth) + "px";
+});
+svg.addEventListener("pointerleave", () => { $("tip").style.display = "none"; hover.setAttribute("visibility", "hidden"); });
+new ResizeObserver(draw).observe($("plot")); draw();
+</script>
+</body></html>
