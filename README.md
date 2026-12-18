@@ -55,8 +55,16 @@ backtest sweep --strategy mon_fri --grid "n=5:20:5;z=1|1.2|1.5" your own (start:
 ```
 
 The result is `results\sweep_001\sweep.csv`, best first. A sweep over all markets takes 20 seconds to a few minutes,
-depending on the grid. The best of thousands of combinations is always partly luck, so search on one period and check
-on another:
+depending on the grid.
+
+The best of thousands of combinations is always partly luck, so the sweep searches on one period and checks on others.
+It uses the `split` dates in `settings.ini`. It ranks the combinations on the first period only (train, up to
+2016-12-31) and shows the same combinations in each later period (test1, test2), which the ranking never saw.
+Below the table it compares the 10 best in train with the median of the whole grid in each test period. If the best are
+no better there, the ranking found luck. Other periods for one sweep: `--split 2012-12-31,2018-12-31`.
+
+The test figures come from one continuous run, so a trade that is open on a split date counts on both sides. For a
+completely separate check, search with `--to` and test the winner with `--from`:
 
 ```
 backtest sweep --strategy high_atr --to 2016-12-31

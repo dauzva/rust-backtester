@@ -40,10 +40,11 @@ run only
 sweep only
   --grid \"n=5:20:5;z=1|1.5\"  values to try (start:end:step, or a list with |); the others keep their default
                              without --grid: the whole grid written in the strategy file
+                             ranks on the first period of split (train) and shows the later ones (test)
 
 Examples
   backtest run --strategy mon_fri --from 2017-01-01
-  backtest sweep --strategy mon_fri --to 2016-12-31
+  backtest sweep --strategy mon_fri --split 2012-12-31,2018-12-31
   backtest sweep --strategy high_atr --market ES,GC --grid \"n=5:20:5\"
 ";
 
@@ -208,12 +209,14 @@ fn run(s: &Settings, special: &Options) -> Result<(), String> {
 }
 
 /// What a sweep keeps of one run on one market.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Score {
     sharpe: f64,
     trades: u32,
     pnl: f64,
     drawdown: f64,
+    /// Sharpe ratio in each period of `split` (NaN where this market has no days)
+    periods: Vec<f64>,
 }
 
 fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
@@ -239,8 +242,13 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
         eprintln!("  ({} more rejected by the strategy's own validate)", rejected);
     }
     let t0 = Instant::now();
-    // (sum of the Sharpe ratios, markets with a positive one, trades) per parameter set
+    // (sum of the Sharpe ratios, markets with a positive one, trades) per parameter set, over all dates
     let mut total = vec![(0.0f64, 0u32, 0u64); grid.len()];
+    // the periods of `split`: (sum of the Sharpe ratios, markets with days there) per parameter set and period
+    let nper = s.split.len() + 1;
+    let mut per = vec![vec![(0.0f64, 0u32); nper]; grid.len()];
+    // first and last day of each period over all markets, for the labels
+    let mut span = vec![(i64::MAX, i64::MIN); nper];
     let mut last: Vec<Score> = Vec::new();
     let mut used: Vec<String> = Vec::new();
     for (k, f) in files.iter().enumerate() {
@@ -258,14 +266,28 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
         for i in (m.start..d.n()).rev() {
             cap[d.day_of_bar()[i] as usize] = market_capital(d, i);
         }
+        // where the split dates cut this market's days, as the report's periods do
+        let days = &d.days()[first..];
+        let mut cuts = vec![0];
+        cuts.extend(s.split.iter().map(|&t| days.partition_point(|&x| x <= t)));
+        cuts.push(days.len());
         let (scores, _) = sweep(x, d, &grid, &exec_config(&m), s.threads, |st, daily| {
             let r: Vec<f64> = daily[first..].iter().zip(&cap[first..]).map(|(p, c)| p / c).collect();
-            Score { sharpe: sharpe(&r, &mut Vec::new()), trades: st.trades, pnl: st.total_pnl, drawdown: st.max_drawdown }
+            let mut tmp = Vec::new();
+            let periods = cuts.windows(2).map(|w| if w[1] > w[0] { sharpe(&r[w[0]..w[1]], &mut tmp) } else { f64::NAN }).collect();
+            Score { sharpe: sharpe(&r, &mut tmp), trades: st.trades, pnl: st.total_pnl, drawdown: st.max_drawdown, periods }
         });
         for (t, x) in total.iter_mut().zip(&scores) {
             t.0 += x.sharpe;
             t.1 += (x.sharpe > 0.0) as u32;
             t.2 += x.trades as u64;
+        }
+        for (p, w) in cuts.windows(2).enumerate().filter(|(_, w)| w[1] > w[0]) {
+            span[p] = (span[p].0.min(days[w[0]]), span[p].1.max(days[w[1] - 1]));
+            for (q, x) in per.iter_mut().zip(&scores) {
+                q[p].0 += x.periods[p];
+                q[p].1 += 1;
+            }
         }
         last = scores;
         used.push(m.symbol.clone());
@@ -277,14 +299,35 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
         return Err("no market could be traded".into());
     }
     let n = used.len() as f64;
+    let all = |k: usize| total[k].0 / n;
+    // Periods with data. With two or more, the first is the train period: the ranking uses only its dates, and the
+    // others are test periods it never saw. With one (no split, or --from/--to inside one period) the ranking uses all dates.
+    let active: Vec<usize> = (0..nper).filter(|&p| per[0][p].1 > 0).collect();
+    let split = active.len() > 1;
+    let mean = |k: usize, p: usize| per[k][p].0 / per[k][p].1 as f64;
+    let key = |k: usize| if split { mean(k, active[0]) } else { all(k) };
     let mut order: Vec<usize> = (0..grid.len()).collect();
-    order.sort_by(|&a, &b| total[b].0.total_cmp(&total[a].0).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+    let months = |p: usize| format!("{}_to_{}", &iso_date(span[p].0)[..7], &iso_date(span[p].1)[..7]);
+    let name = |i: usize| if i == 0 { "train".to_string() } else { format!("test{}", i) };
 
     let single = used.len() == 1;
-    let mut csv = format!("{},mean_sharpe,markets_up,trades{}\n", x.param_names().join(","), if single { ",total_pnl,max_drawdown" } else { "" });
+    let mut csv = x.param_names().join(",");
+    if split {
+        for (i, &p) in active.iter().enumerate() {
+            csv += &format!(",{}_{}", name(i), months(p));
+        }
+    }
+    csv += &format!(",mean_sharpe,markets_up,trades{}\n", if single { ",total_pnl,max_drawdown" } else { "" });
     for &k in &order {
         let v: Vec<String> = x.to_values(&grid[k]).iter().map(|v| v.to_string()).collect();
-        csv += &format!("{},{:.4},{},{}", v.join(","), total[k].0 / n, total[k].1, total[k].2);
+        csv += &v.join(",");
+        if split {
+            for &p in &active {
+                csv += &format!(",{:.4}", mean(k, p));
+            }
+        }
+        csv += &format!(",{:.4},{},{}", all(k), total[k].1, total[k].2);
         if single {
             csv += &format!(",{:.2},{:.2}", last[k].pnl, last[k].drawdown);
         }
@@ -292,13 +335,31 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
     }
     let dir = output::new_folder(&s.results, "sweep")?;
     output::write(&dir.join("sweep.csv"), &csv)?;
-    let line = |k: usize| format!("{:>7.3}  {:>7}  {:>8}   {}", total[k].0 / n, format!("{}/{}", total[k].1, used.len()), total[k].2, show_params(x, &x.to_values(&grid[k])));
+    let line = |k: usize| {
+        let mut l = String::new();
+        if split {
+            for &p in &active {
+                l += &format!("{:>7.3} ", mean(k, p));
+            }
+        }
+        l + &format!("{:>7.3}  {:>7}  {:>8}   {}", all(k), format!("{}/{}", total[k].1, used.len()), total[k].2, show_params(x, &x.to_values(&grid[k])))
+    };
     if single {
         println!("Sharpe ratio on {} (the same figure as in by_market.csv of a run)\n", used[0]);
     } else {
         println!("Sharpe = average of the Sharpe ratios of the {} single markets (those in by_market.csv of a run).\nIt is lower than the Sharpe ratio of the portfolio that 'run' shows, because markets offset each other there.\n", used.len());
     }
-    println!(" Sharpe  mkts up    trades   parameters");
+    if split {
+        println!("Ranked on the train period only. The test periods are later dates the ranking did not use (the split dates):");
+        for (i, &p) in active.iter().enumerate() {
+            println!("  {:<6} {}", name(i), months(p).replace('_', " "));
+        }
+        println!("'all' is every date together; 'mkts up' and 'trades' are for every date too.\n");
+        let head: String = (0..active.len()).map(|i| format!("{:>7} ", name(i))).collect();
+        println!("{}    all  mkts up    trades   parameters", head);
+    } else {
+        println!(" Sharpe  mkts up    trades   parameters");
+    }
     for &k in order.iter().take(10) {
         println!("{}", line(k));
     }
@@ -306,9 +367,24 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
         Some(rank) => println!("\ndefault parameters: rank {} of {}\n{}", rank + 1, grid.len(), line(order[rank])),
         None => println!("\n(the default parameters are not in this grid)"),
     }
-    let up = total.iter().filter(|t| t.0 > 0.0).count();
-    println!("\nWhole grid: median {:.3}, {:.0}% of the parameter sets above 0.", total[order[order.len() / 2]].0 / n, 100.0 * up as f64 / grid.len() as f64);
-    println!("The best of {} tries looks better than it is. Judge it on dates that the sweep did not use (--to here, --from in run).", grid.len());
+    let median = |f: &dyn Fn(usize) -> f64| {
+        let mut v: Vec<f64> = (0..grid.len()).map(f).collect();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let up = (0..grid.len()).filter(|&k| key(k) > 0.0).count();
+    println!("\nWhole grid: median {:.3}, {:.0}% of the parameter sets above 0{}.", median(&key), 100.0 * up as f64 / grid.len() as f64, if split { " (train)" } else { "" });
+    if split {
+        let top = &order[..order.len().min(10)];
+        for (i, &p) in active.iter().enumerate().skip(1) {
+            let avg = top.iter().map(|&k| mean(k, p)).sum::<f64>() / top.len() as f64;
+            println!("In {}: the {} best in train average {:.3}; the median of the whole grid is {:.3}.", name(i), top.len(), avg, median(&|k| mean(k, p)));
+        }
+        println!("If the best in train are no better than the median in test, the ranking found luck, not an edge.");
+        println!("Test figures come from the same continuous run: a trade open at a split date counts its days on each side.");
+    } else {
+        println!("The best of {} tries looks better than it is. Judge it on dates that the sweep did not use (--to here, --from in run).", grid.len());
+    }
     println!("\nAll results: {}", dir.join("sweep.csv").display());
     Ok(())
 }
