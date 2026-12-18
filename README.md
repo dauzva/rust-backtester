@@ -54,8 +54,17 @@ backtest sweep --strategy high_atr                              the grid written
 backtest sweep --strategy mon_fri --grid "n=5:20:5;z=1|1.2|1.5" your own (start:end:step, or a list with |)
 ```
 
-The result is `results\sweep_001\sweep.csv`, best first. A sweep over all markets takes 20 seconds to a few minutes,
-depending on the grid.
+The result is `results\sweep_001`, with `sweep.csv` (every parameter set, best first) and `report.html`. Add `--open yes`
+to open the report when done. A sweep over all markets takes 20 seconds to a few minutes, depending on the grid.
+
+The report shows:
+
+- whether the ranking holds up: the 10 best in train against the median of all sets in each test period, and a dot
+  chart of train against test for every set
+- the cumulative return of the best set, the 10 best, the default parameters and the average of all sets, with the test
+  periods shaded (click a row of the table to add a set)
+- every parameter set, sortable by any column
+- each parameter on its own: the average result of each of its values in train and in each test period
 
 The best of thousands of combinations is always partly luck, so the sweep searches on one period and checks on others.
 It uses the `split` dates in `settings.ini`. It ranks the combinations on the first period only (train, up to

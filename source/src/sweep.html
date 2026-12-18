@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sweep report</title>
+<style>
+/*CSS*/
+.cards { display:flex; flex-wrap:wrap; gap:12px; margin:10px 0 4px; }
+.card { flex:1 1 260px; border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
+.card h3 { font-size:14px; margin:0 0 6px; } .card .big { font-size:22px; font-weight:650; font-variant-numeric:tabular-nums; }
+.card p { margin:2px 0; font-size:13.5px; }
+.multi { display:grid; grid-template-columns:repeat(auto-fit,minmax(330px,1fr)); gap:18px; margin-top:12px; }
+.multi h3 { font-size:14px; margin:0 0 4px; }
+#params { grid-template-columns:repeat(auto-fit,minmax(400px,1fr)); } #params th { min-width:0; } #params table { width:auto; min-width:100%; }
+.dots { display:flex; flex-wrap:wrap; gap:4px 16px; font-size:13px; color:var(--soft); margin-top:6px; }
+.dot { display:inline-block; width:9px; height:9px; border-radius:50%; vertical-align:middle; margin-right:6px; }
+#sets th { cursor:pointer; user-select:none; } #sets th:hover { color:var(--ink); }
+#sets tr.pick { cursor:pointer; } #sets tr.pick:hover td { background:var(--bg); }
+#sets tr.def td { font-weight:650; } #sets td.mark { width:14px; padding-left:4px; padding-right:0; }
+button.plain { font:inherit; font-size:13.5px; color:var(--ink); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; }
+td.best { font-weight:700; }
+</style>
+</head>
+<body><main>
+<h1 id="title">Sweep report</h1>
+<p class="soft" id="sub"></p>
+<section id="holdbox"><h2>Does the ranking hold up on later dates?</h2>
+<p class="soft">The parameter sets were ranked on the train period only. The test periods are later dates the ranking never saw. If it found something real, the best in train stay above the rest in the tests, and the dots below rise from left to right. A flat cloud means the train figures were luck.</p>
+<div class="cards" id="checks"></div>
+<div class="multi" id="scatters"></div>
+<div class="dots" id="dotkey"></div></section>
+<section><h2>Cumulative return</h2>
+<p class="soft">Sum of the monthly returns in % of capital, averaged over the markets, not compounded; by month, so close to, but not exactly, what <code>run</code> shows for the same parameters. <span id="shadenote">Shaded: the test periods.</span> Click a name to single it out; click a row in the table below to add that parameter set.</p>
+<div id="legend"></div><div id="plot"><svg id="chart" role="img" aria-label="Cumulative return of parameter sets"></svg><div id="tip"></div></div></section>
+<section><h2>Parameter sets</h2>
+<p class="soft">Sharpe ratio = average of the Sharpe ratios of the single markets (those in by_market.csv of a run). It is lower than the Sharpe ratio of the portfolio that <code>run</code> shows, because markets offset each other there. Click a column to sort. "Markets up" and "trades" cover every date.</p>
+<div class="scroll"><table class="sticky" id="sets"></table></div>
+<p><button class="plain" id="more"></button></p></section>
+<section id="parambox"><h2>Each parameter on its own</h2>
+<p class="soft">Average Sharpe ratio of all parameter sets with that value; the highest in each column is in bold. A parameter matters when its rows differ. When the best value in train is not the best in the tests, the choice of that value is fitted to noise.</p>
+<div class="multi" id="params"></div></section>
+<section><h2>Strategy</h2><dl id="strategy"></dl></section>
+<section><h2>How the figures are made</h2><ul id="notes">
+<li>Every parameter set is run on every market over all dates, in one continuous run. The period figures are the Sharpe ratios of the returns inside each period, so a trade that is open on a split date counts on both sides.</li>
+<li>For a completely separate test, sweep with <code>--to</code> and run the winner with <code>--from</code>.</li>
+<li>Signals, stops, position size, capital and costs are the same as in <code>run</code>.</li>
+</ul></section>
+<section id="skipbox"><h2>Markets left out</h2><ul id="skipped"></ul></section>
+</main>
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const f = (x, d = 2) => x == null ? "" : (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "\u2212");
+const row = (t, cells, tag = "td") => { const r = el("tr"); cells.forEach(c => r.append(c instanceof Node ? c : el(tag, c))); t.append(r); return r; };
+const N = D.all.length, P = D.periods.length, split = P > 1, C = P + 1;
+const pname = p => !split ? "Sharpe" : p === 0 ? "train" : `test ${p}`;
+// column c: 0..P-1 the periods (only when split), P = all dates
+const sh = (k, c) => c < P ? D.sharpe[k][c] : D.all[k];
+const cols = split ? [...Array(C).keys()] : [P];
+const colname = c => c === P ? (split ? "all dates" : "Sharpe") : pname(c);
+const key = k => split ? D.sharpe[k][0] : D.all[k];
+const rank = [...Array(N).keys()].sort((a, b) => key(b) - key(a) || a - b);
+const place = new Array(N); rank.forEach((k, i) => place[k] = i + 1);
+const leaders = rank.slice(0, Math.min(10, N));
+const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+const median = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+const show = k => D.names.map((n, i) => `${n}=${D.values[k][i]}`).join(", ");
+const abs = cols.flatMap(c => D.all.map((_, k) => Math.abs(sh(k, c)))).sort((a, b) => a - b);
+const full = Math.max(0.1, abs[Math.floor(abs.length * 0.95)] || 0);
+const heat = (x, d = 3) => { const c = el("td", f(x, d), "heat"); if (x != null) c.style.background = `rgba(var(${x >= 0 ? "--pos" : "--neg"}),${(Math.min(1, Math.abs(x) / full) * 0.6).toFixed(3)})`; return c; };
+const nice = (lo, hi, parts) => { if (hi - lo < 1e-9) { lo -= 0.05; hi += 0.05; } const raw = (hi - lo) / parts, p10 = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map(x => x * p10).find(x => x >= raw); return [Math.floor(lo / step) * step, Math.ceil(hi / step) * step, step]; };
+const digits = step => step < 0.1 ? 2 : step < 1 ? 1 : 0;
+const NS = "http://www.w3.org/2000/svg";
+const add = (svg, tag, a, text) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; svg.append(e); return e; };
+
+$("title").textContent = "Sweep report: " + D.strategy;
+$("sub").textContent = `${N} parameter ${N === 1 ? "set" : "sets"} on ${D.markets.length} ${D.markets.length === 1 ? "market" : "markets"}, ${D.first} to ${D.last}` + (split ? `. Ranked on ${D.periods[0]} (train).` : ". Ranked on all dates: there are no split dates in this range.");
+
+// --- does the ranking hold up?
+const ranks = v => { const o = [...v.keys()].sort((a, b) => v[a] - v[b]), r = new Array(v.length); for (let i = 0; i < o.length;) { let j = i; while (j + 1 < o.length && v[o[j + 1]] === v[o[i]]) j++; for (let t = i; t <= j; t++) r[o[t]] = (i + j) / 2; i = j + 1; } return r; };
+const corr = (a, b) => { const ma = mean(a), mb = mean(b); let ab = 0, aa = 0, bb = 0; a.forEach((x, i) => { ab += (x - ma) * (b[i] - mb); aa += (x - ma) ** 2; bb += (b[i] - mb) ** 2; }); return aa && bb ? ab / Math.sqrt(aa * bb) : null; };
+if (!split) $("holdbox").remove();
+else {
+  const train = D.all.map((_, k) => sh(k, 0)), rt = ranks(train);
+  for (let p = 1; p < P; p++) {
+    const test = D.all.map((_, k) => sh(k, p)), best = mean(leaders.map(k => sh(k, p))), med = median(test), rho = corr(rt, ranks(test));
+    const c = el("div", null, "card");
+    c.append(el("h3", `${pname(p)}: ${D.periods[p]}`));
+    const b = el("div", null, "big"); b.textContent = `${f(best, 3)} vs ${f(med, 3)}`; c.append(b);
+    c.append(el("p", `the ${leaders.length} best in train vs the median of all ${N}`, "soft"));
+    c.append(el("p", best > med ? "The best in train stayed above the median here." : "The best in train were no better than the median here: the ranking did not carry over."));
+    if (rho != null) c.append(el("p", `Rank correlation train \u2192 ${pname(p)}: ${f(rho)} (1 = same order, 0 = no relation).`, "soft"));
+    $("checks").append(c);
+
+    const box = el("div"); box.append(el("h3", `train (across) vs ${pname(p)} (up)`));
+    const svg = document.createElementNS(NS, "svg"); svg.setAttribute("role", "img"); svg.setAttribute("aria-label", `Sharpe ratio in train vs ${pname(p)}`); box.append(svg); $("scatters").append(box);
+    const W = 380, H = 300, L = 44, R = 12, T = 10, B = 30;
+    const [x0, x1, xs] = nice(Math.min(0, ...train), Math.max(0, ...train), 5), [y0, y1, ys] = nice(Math.min(0, ...test), Math.max(0, ...test), 5);
+    const X = v => L + (W - L - R) * (v - x0) / (x1 - x0), Y = v => T + (H - T - B) * (y1 - v) / (y1 - y0);
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    for (let v = x0; v <= x1 + xs / 2; v += xs) { add(svg, "line", { x1: X(v), x2: X(v), y1: T, y2: H - B, stroke: Math.abs(v) < xs / 2 ? "var(--soft)" : "var(--grid)" }); add(svg, "text", { x: X(v), y: H - 10, "text-anchor": "middle" }, f(v, digits(xs))); }
+    for (let v = y0; v <= y1 + ys / 2; v += ys) { add(svg, "line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: Math.abs(v) < ys / 2 ? "var(--soft)" : "var(--grid)" }); add(svg, "text", { x: L - 6, y: Y(v) + 4, "text-anchor": "end" }, f(v, digits(ys))); }
+    const dot = (k, r, fill, stroke) => { const c = add(svg, "circle", { cx: X(train[k]).toFixed(1), cy: Y(test[k]).toFixed(1), r, fill, stroke: stroke || "none", "stroke-width": 2, "fill-opacity": fill === "none" ? 1 : 0.75 }); add(c, "title", {}, `${show(k)}\ntrain ${f(train[k], 3)}, ${pname(p)} ${f(test[k], 3)}`); };
+    const isTop = new Set(leaders);
+    D.all.forEach((_, k) => { if (!isTop.has(k)) dot(k, 2.6, "var(--soft)"); });
+    leaders.forEach(k => dot(k, 3.6, "var(--c0)"));
+    if (D.default >= 0) dot(D.default, 5.5, "none", "var(--c1)");
+  }
+  $("dotkey").append(...[["var(--soft)", "a parameter set"], ["var(--c0)", `the ${leaders.length} best in train`], ...(D.default >= 0 ? [["var(--c1)", "the default parameters"]] : [])].map(([c, t]) => { const s = el("span"), d = el("span", null, "dot"); d.style.background = c; s.append(d, t); return s; }));
+}
+
+// --- cumulative return
+const curve = Object.fromEntries(D.curves.map(c => [c.k, c.v]));
+const avgOf = ks => D.months.map((_, i) => mean(ks.map(k => curve[k][i])));
+const series = [];
+const palette = ["var(--c0)", "var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c5)", "var(--c6)", "var(--c7)"];
+series.push({ name: (split ? "Best in train: " : "Best: ") + show(rank[0]), v: curve[rank[0]], color: palette[0], width: 2.6 });
+if (leaders.length > 1 && leaders.every(k => curve[k])) series.push({ name: `${leaders.length} best${split ? " in train" : ""}, average`, v: avgOf(leaders), color: palette[1] });
+if (D.default >= 0 && D.default !== rank[0]) series.push({ name: "Default parameters", v: curve[D.default], color: palette[2] });
+series.push({ name: `All ${N} parameter sets, average`, v: D.grid_curve, color: "var(--soft)", dash: true });
+const fixed = series.length;
+let picked = null, hover = null, extra = 3;
+const swatch = s => { const k = el("span", null, "key"); k.style.background = s.dash ? "repeating-linear-gradient(90deg,var(--soft) 0 4px,transparent 4px 7px)" : s.color; return k; };
+function legend() {
+  $("legend").replaceChildren();
+  series.forEach((s, i) => { const b = el("button"); b.append(swatch(s), s.name); b.setAttribute("aria-pressed", String(picked === i)); b.onclick = () => { picked = picked === i ? null : i; legend(); draw(); }; $("legend").append(b); });
+}
+const svg = $("chart"), n = D.months.length;
+const starts = split ? D.starts.map(s => D.months.findIndex(m => m >= s)).filter(i => i >= 0) : [];
+if (!starts.length) $("shadenote").remove();
+let W, H, X, Y, lo, hi, step; const L = 46, R = 14, T = 10, B = 26;
+const g = (tag, a, t) => add(svg, tag, a, t);
+function draw() {
+  W = Math.max(320, $("plot").clientWidth); H = Math.min(440, Math.max(260, W * 0.42));
+  [lo, hi, step] = nice(Math.min(0, ...series.flatMap(s => s.v)), Math.max(0, ...series.flatMap(s => s.v)), 8);
+  X = i => L + (W - L - R) * (n > 1 ? i / (n - 1) : 0.5); Y = v => T + (H - T - B) * (hi - v) / (hi - lo);
+  svg.replaceChildren(); svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  starts.forEach((s, j) => { const e = j + 1 < starts.length ? starts[j + 1] : n - 1; g("rect", { x: X(s), y: T, width: Math.max(0, X(e) - X(s)), height: H - T - B, fill: "var(--grid)", opacity: j % 2 ? 0.45 : 0.8 }); g("text", { x: X(s) + 5, y: T + 14 }, pname(j + 1)); });
+  for (let v = lo; v <= hi + step / 2; v += step) { g("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: Math.abs(v) < step / 2 ? "var(--soft)" : "var(--grid)" }); g("text", { x: L - 7, y: Y(v) + 4, "text-anchor": "end" }, f(v, digits(step)) + "%"); }
+  const yrs = D.months.map((m, i) => [m, i]).filter(([m]) => m.endsWith("-01")), every = Math.ceil(yrs.length / ((W - L - R) / 56)) || 1;
+  yrs.forEach(([m, i], k) => { if (k % every === 0 && X(i) < W - R - 12) g("text", { x: X(i), y: H - 8, "text-anchor": "middle" }, m.slice(0, 4)); });
+  [...series.keys()].reverse().forEach(i => { const s = series[i], on = picked == null || picked === i; g("polyline", { points: s.v.map((v, k) => `${X(k).toFixed(1)},${Y(v).toFixed(1)}`).join(" "), fill: "none", stroke: s.color, "stroke-width": picked === i ? 2.8 : s.width || 1.8, "stroke-linejoin": "round", "stroke-dasharray": s.dash ? "5 4" : "none", opacity: on ? 1 : 0.15 }); });
+  hover = g("line", { x1: 0, x2: 0, y1: T, y2: H - B, stroke: "var(--soft)", visibility: "hidden" });
+}
+svg.addEventListener("pointermove", e => {
+  const b = svg.getBoundingClientRect(), k = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - b.left) * W / b.width - L) / (W - L - R) * (n - 1)))), x = X(k), tip = $("tip");
+  hover.setAttribute("x1", x); hover.setAttribute("x2", x); hover.setAttribute("visibility", "visible");
+  tip.replaceChildren(el("div", D.months[k], "soft"));
+  series.map((s, i) => [s.v[k], i]).filter(([, i]) => picked == null || i === picked).sort((a, b) => b[0] - a[0]).forEach(([v, i]) => { const r = el("div"); r.append(swatch(series[i]), series[i].name.length > 60 ? series[i].name.slice(0, 57) + "..." : series[i].name, el("b", f(v) + "%")); tip.append(r); });
+  tip.style.display = "block"; tip.style.left = (x < W / 2 ? x + 14 : x - 14 - tip.offsetWidth) + "px";
+});
+svg.addEventListener("pointerleave", () => { $("tip").style.display = "none"; hover.setAttribute("visibility", "hidden"); });
+legend(); new ResizeObserver(draw).observe($("plot"));
+
+// --- table of parameter sets
+let sortBy = split ? 0 : P, sortParam = -1, all = N <= 50;
+const toggle = k => {
+  const i = series.findIndex(s => s.k === k);
+  if (i >= 0) { series.splice(i, 1); if (picked != null && picked >= i) picked = picked === i ? null : picked - 1; }
+  else { series.push({ k, name: show(k), v: curve[k], color: palette[extra++ % palette.length] }); }
+  legend(); draw(); table();
+};
+function table() {
+  const t = $("sets"); t.replaceChildren();
+  const hr = row(t, ["", "rank", ...D.names, ...cols.map(colname), "markets up", "trades"], "th");
+  [...hr.children].forEach((th, j) => {
+    const p = j - 2, c = j - 2 - D.names.length;
+    if (j < 2) { th.onclick = () => { sortParam = -1; sortBy = split ? 0 : P; table(); }; return; }
+    if (p < D.names.length) th.onclick = () => { sortParam = p; table(); };
+    else if (c < cols.length) th.onclick = () => { sortParam = -1; sortBy = cols[c]; table(); };
+    else th.onclick = () => { sortParam = -2 - (c - cols.length); table(); };
+  });
+  const by = sortParam >= 0 ? (a, b) => D.values[a][sortParam] - D.values[b][sortParam] || key(b) - key(a)
+    : sortParam === -2 ? (a, b) => D.up[b] - D.up[a] : sortParam === -3 ? (a, b) => D.trades[b] - D.trades[a]
+    : (a, b) => sh(b, sortBy) - sh(a, sortBy) || a - b;
+  const order = [...Array(N).keys()].sort(by), shown = all ? order : order.slice(0, 50);
+  if (!all && D.default >= 0 && !shown.includes(D.default)) shown.push(D.default);
+  shown.forEach(k => {
+    const on = series.find(s => s.k === k), mark = el("td", on ? "\u25CF" : "", "mark");
+    if (on) mark.style.color = on.color;
+    const r = row(t, [mark, String(place[k]), ...D.values[k].map(String), ...cols.map(c => heat(sh(k, c))), `${D.up[k]}/${D.markets.length}`, D.trades[k].toLocaleString("en-US")]);
+    if (k === D.default) { r.classList.add("def"); r.title = "the default parameters"; r.children[1].textContent += " default"; }
+    if (curve[k]) { r.classList.add("pick"); r.onclick = () => toggle(k); }
+  });
+  $("more").textContent = all ? "Show the first 50" : `Show all ${N}`;
+  $("more").style.display = N > 50 ? "" : "none";
+}
+$("more").onclick = () => { all = !all; table(); };
+table();
+
+// --- each parameter on its own
+let anyParam = false;
+D.names.forEach((name, i) => {
+  const vals = [...new Set(D.values.map(v => v[i]))].sort((a, b) => a - b);
+  if (vals.length < 2) return;
+  anyParam = true;
+  const box = el("div"); box.append(el("h3", name));
+  const t = el("table"), sc = el("div", null, "scroll"); sc.append(t); box.append(sc); $("params").append(box);
+  row(t, ["value", "sets", ...cols.map(colname)], "th");
+  const m = vals.map(v => { const ks = D.all.map((_, k) => k).filter(k => D.values[k][i] === v); return [ks.length, cols.map(c => mean(ks.map(k => sh(k, c))))]; });
+  const best = cols.map((_, j) => Math.max(...m.map(x => x[1][j])));
+  vals.forEach((v, r) => { const tr = row(t, [String(v), String(m[r][0]), ...m[r][1].map(x => heat(x))]); m[r][1].forEach((x, j) => { if (x === best[j]) tr.children[2 + j].classList.add("best"); }); });
+});
+if (!anyParam) $("parambox").remove();
+
+// --- strategy and markets
+const dl = $("strategy");
+dl.append(el("dt", D.strategy), el("dd", D.description));
+dl.append(el("dt", "Default parameters"), el("dd", D.default >= 0 ? show(D.default) : D.default_text + " (not in this grid)"));
+dl.append(el("dt", "Grid"), el("dd", D.grid));
+dl.append(el("dt", "Markets"), el("dd", D.markets.join(", ")));
+D.notes.forEach(n => $("notes").append(el("li", n)));
+if (D.skipped.length) D.skipped.forEach(([m, w]) => $("skipped").append(el("li", `${m}: ${w}`))); else $("skipbox").remove();
+</script>
+</body></html>

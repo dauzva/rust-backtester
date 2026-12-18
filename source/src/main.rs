@@ -21,7 +21,7 @@ const HELP: &str = "\
 backtest - runs the strategies in the strategies folder on real daily futures data
 
   backtest run       every strategy on every market; writes a report to results\\run_NNN
-  backtest sweep     one strategy, many parameter values; writes results\\sweep_NNN\\sweep.csv
+  backtest sweep     one strategy, many parameter values; writes a report to results\\sweep_NNN
   backtest list      the strategies, their parameters and grids
   backtest markets   the markets, their dates and costs, and which are left out and why
 
@@ -36,7 +36,7 @@ Options (they override settings.ini for one run; settings.ini explains each of t
 
 run only
   --params \"n=15,z=1.2\"      change parameters of the one strategy chosen with --strategy
-  --open yes                 open the report when done
+  --open yes                 open the report when done (run and sweep)
 sweep only
   --grid \"n=5:20:5;z=1|1.5\"  values to try (start:end:step, or a list with |); the others keep their default
                              without --grid: the whole grid written in the strategy file
@@ -69,7 +69,7 @@ fn command(args: &[String]) -> Result<(), String> {
     }
     let extra: &[&str] = match name {
         "run" => &["settings", "params", "open"],
-        "sweep" => &["settings", "grid"],
+        "sweep" => &["settings", "grid", "open"],
         "list" | "markets" => &["settings"],
         _ => return Err(format!("unknown command '{}' (run, sweep, list, markets, help)", name)),
     };
@@ -141,13 +141,23 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
 
+/// `--open yes|no`
+fn open_flag(special: &Options) -> Result<bool, String> {
+    match special.get("open").map(String::as_str) {
+        None | Some("no") => Ok(false),
+        Some("yes") => Ok(true),
+        Some(v) => Err(format!("--open: expected yes or no, got '{}'", v)),
+    }
+}
+
+/// Opens a report with the default browser (`start` with an empty title).
+fn open_file(p: &std::path::Path) {
+    let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(p).status();
+}
+
 fn run(s: &Settings, special: &Options) -> Result<(), String> {
     let t0 = Instant::now();
-    let open = match special.get("open").map(String::as_str) {
-        None | Some("no") => false,
-        Some("yes") => true,
-        Some(v) => return Err(format!("--open: expected yes or no, got '{}'", v)),
-    };
+    let open = open_flag(special)?;
     let list = strategies(s)?;
     let mut chosen: Vec<(PyStrategy, Vec<f64>)> = Vec::new();
     if special.contains_key("params") && list.len() != 1 {
@@ -199,8 +209,7 @@ fn run(s: &Settings, special: &Options) -> Result<(), String> {
     output::write_report(&report, &r, &output::Info { names: &names, descriptions: &descriptions, params: &params, notes: &notes }, &periods, &rows)?;
     println!("\nReport: {}", report.display());
     if open {
-        // `start` with an empty title opens the file with the default browser
-        let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(&report).status();
+        open_file(&report);
     }
     if r.errors {
         return Err("some data files could not be read (see 'Left out' above); the results cover the other markets".into());
@@ -217,9 +226,12 @@ struct Score {
     drawdown: f64,
     /// Sharpe ratio in each period of `split` (NaN where this market has no days)
     periods: Vec<f64>,
+    /// sum of the daily returns in each month of this market, for the report's chart
+    monthly: Vec<f64>,
 }
 
 fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
+    let open = open_flag(special)?;
     let list = strategies(s)?;
     let [x] = &list[..] else {
         return Err("sweep needs one strategy: add --strategy NAME (backtest list shows them)".into());
@@ -249,6 +261,13 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
     let mut per = vec![vec![(0.0f64, 0u32); nper]; grid.len()];
     // first and last day of each period over all markets, for the labels
     let mut span = vec![(i64::MAX, i64::MIN); nper];
+    // for the report's chart: per parameter set the sum of all markets' returns per month (columns in the order
+    // first seen, `col_of` gives the month of each), and each market's first and last day
+    let mut col_of: BTreeMap<String, usize> = BTreeMap::new();
+    let mut msum: Vec<Vec<f64>> = vec![Vec::new(); grid.len()];
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    let mut alldays: std::collections::BTreeSet<i64> = Default::default();
+    let mut skipped: Vec<(String, String)> = Vec::new();
     let mut last: Vec<Score> = Vec::new();
     let mut used: Vec<String> = Vec::new();
     for (k, f) in files.iter().enumerate() {
@@ -256,6 +275,7 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
             Ok(m) => m,
             Err(why) => {
                 eprintln!("\r  left out: {:<14} {}", f.symbol, why);
+                skipped.push((f.symbol.clone(), why));
                 continue;
             }
         };
@@ -271,12 +291,39 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
         let mut cuts = vec![0];
         cuts.extend(s.split.iter().map(|&t| days.partition_point(|&x| x <= t)));
         cuts.push(days.len());
+        // month of each day, numbered within this market
+        let mut mkeys: Vec<String> = Vec::new();
+        let mon: Vec<usize> = days
+            .iter()
+            .map(|&t| {
+                let key = &iso_date(t)[..7];
+                if mkeys.last().map(String::as_str) != Some(key) {
+                    mkeys.push(key.to_string());
+                }
+                mkeys.len() - 1
+            })
+            .collect();
         let (scores, _) = sweep(x, d, &grid, &exec_config(&m), s.threads, |st, daily| {
             let r: Vec<f64> = daily[first..].iter().zip(&cap[first..]).map(|(p, c)| p / c).collect();
             let mut tmp = Vec::new();
             let periods = cuts.windows(2).map(|w| if w[1] > w[0] { sharpe(&r[w[0]..w[1]], &mut tmp) } else { f64::NAN }).collect();
-            Score { sharpe: sharpe(&r, &mut tmp), trades: st.trades, pnl: st.total_pnl, drawdown: st.max_drawdown, periods }
+            let mut monthly = vec![0.0; mkeys.len()];
+            for (v, &j) in r.iter().zip(&mon) {
+                monthly[j] += v;
+            }
+            Score { sharpe: sharpe(&r, &mut tmp), trades: st.trades, pnl: st.total_pnl, drawdown: st.max_drawdown, periods, monthly }
         });
+        let gcol: Vec<usize> = mkeys.iter().map(|key| { let c = col_of.len(); *col_of.entry(key.clone()).or_insert(c) }).collect();
+        for (q, x) in msum.iter_mut().zip(&scores) {
+            q.resize(col_of.len(), 0.0);
+            for (v, &c) in x.monthly.iter().zip(&gcol) {
+                q[c] += v;
+            }
+        }
+        if let (Some(&a), Some(&b)) = (days.first(), days.last()) {
+            spans.push((a, b));
+            alldays.extend(days.iter().copied());
+        }
         for (t, x) in total.iter_mut().zip(&scores) {
             t.0 += x.sharpe;
             t.1 += (x.sharpe > 0.0) as u32;
@@ -385,7 +432,69 @@ fn sweep_command(s: &Settings, special: &Options) -> Result<(), String> {
     } else {
         println!("The best of {} tries looks better than it is. Judge it on dates that the sweep did not use (--to here, --from in run).", grid.len());
     }
+
+    // the report: monthly portfolio return per set = sum over the markets / markets alive (on average in the month),
+    // the way `run` averages the markets alive on each day
+    let keys: Vec<&String> = col_of.keys().collect();
+    let mut alive = vec![(0.0f64, 0.0f64); col_of.len()];
+    for &day in &alldays {
+        let a = &mut alive[col_of[&iso_date(day)[..7]]];
+        a.0 += spans.iter().filter(|s| s.0 <= day && day <= s.1).count() as f64;
+        a.1 += 1.0;
+    }
+    let curve = |k: usize| -> Vec<f64> {
+        let mut c = 0.0;
+        keys.iter().map(|key| { let j = col_of[*key]; c += msum[k][j] / (alive[j].0 / alive[j].1); 100.0 * c }).collect()
+    };
+    let default_k = (0..grid.len()).find(|&k| x.to_values(&grid[k]) == default);
+    let mut chosen: Vec<usize> = if grid.len() <= 1000 { (0..grid.len()).collect() } else { order.iter().take(50).copied().chain(default_k).collect() };
+    chosen.sort();
+    chosen.dedup();
+    let mut grid_curve = vec![0.0; keys.len()];
+    for k in 0..grid.len() {
+        for (g, v) in grid_curve.iter_mut().zip(curve(k)) {
+            *g += v / grid.len() as f64;
+        }
+    }
+    let label = |p: usize| format!("{} to {}", &iso_date(span[p].0)[..7], &iso_date(span[p].1)[..7]);
+    let mut notes = vec![
+        format!("Costs: costs.csv x {}, charged on every entry and exit.", s.cost_multiplier),
+        format!("The first {} daily bars of every market are used only to warm up the indicators.", s.warmup_bars),
+    ];
+    if rejected > 0 {
+        notes.push(format!("{} more parameter sets of the grid were rejected by the strategy's own validate.", rejected));
+    }
+    let names = x.param_names();
+    let report = output::SweepReport {
+        strategy: Strategy::name(x),
+        description: x.description(),
+        names,
+        grid: axes.iter().map(|a| format!("{}={}", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join("|"))).collect::<Vec<_>>().join("; "),
+        default: default_k,
+        default_text: show_params(x, &default),
+        periods: if split { active.iter().map(|&p| label(p)).collect() } else { Vec::new() },
+        starts: if split { active[1..].iter().map(|&p| iso_date(span[p].0)[..7].to_string()).collect() } else { Vec::new() },
+        values: grid.iter().map(|p| x.to_values(p)).collect(),
+        sharpe: (0..grid.len()).map(|k| if split { active.iter().map(|&p| mean(k, p)).collect() } else { Vec::new() }).collect(),
+        all: (0..grid.len()).map(all).collect(),
+        up: total.iter().map(|t| t.1).collect(),
+        trades: total.iter().map(|t| t.2).collect(),
+        markets: used.clone(),
+        skipped,
+        first: iso_date(spans.iter().map(|s| s.0).min().unwrap_or(0)),
+        last: iso_date(spans.iter().map(|s| s.1).max().unwrap_or(0)),
+        months: keys.iter().map(|k| k.to_string()).collect(),
+        curves: chosen.into_iter().map(|k| (k, curve(k))).collect(),
+        grid_curve,
+        notes,
+    };
+    let html = dir.join("report.html");
+    output::write_sweep_report(&html, &report)?;
     println!("\nAll results: {}", dir.join("sweep.csv").display());
+    println!("Report: {}", html.display());
+    if open {
+        open_file(&html);
+    }
     Ok(())
 }
 

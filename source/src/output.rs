@@ -237,5 +237,57 @@ pub fn write_report(path: &Path, r: &Results, info: &Info, periods: &[String], r
     let _ = write!(d, "\"markets\":[{}],", mk.join(","));
     let sk: Vec<String> = r.skipped.iter().map(|(m, w)| format!("[{},{}]", js(m), js(w))).collect();
     let _ = write!(d, "\"skipped\":[{}]}}", sk.join(","));
-    write(path, &include_str!("report.html").replace("/*DATA*/null", &d))
+    write(path, &include_str!("report.html").replace("/*CSS*/", include_str!("report.css")).replace("/*DATA*/null", &d))
+}
+
+/// Everything the sweep report shows. Per parameter set `k` (in grid order): `values[k]`, `sharpe[k]` (one per
+/// period, empty without split dates), `all[k]`, `up[k]`, `trades[k]`.
+pub struct SweepReport<'a> {
+    pub strategy: &'a str,
+    pub description: &'a str,
+    pub names: &'a [&'a str],
+    /// the grid as written, for example "n=5|10; z=1|1.5"
+    pub grid: String,
+    /// index of the default parameters in the grid, if they are in it
+    pub default: Option<usize>,
+    pub default_text: String,
+    /// label of each period ("2003-01 to 2016-12"), and the first month of each test period
+    pub periods: Vec<String>,
+    pub starts: Vec<String>,
+    pub values: Vec<Vec<f64>>,
+    pub sharpe: Vec<Vec<f64>>,
+    pub all: Vec<f64>,
+    pub up: Vec<u32>,
+    pub trades: Vec<u64>,
+    pub markets: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    pub first: String,
+    pub last: String,
+    /// month labels, cumulative return in % at each month's end per chosen set, and the average of all sets
+    pub months: Vec<String>,
+    pub curves: Vec<(usize, Vec<f64>)>,
+    pub grid_curve: Vec<f64>,
+    pub notes: Vec<String>,
+}
+
+/// The self-contained HTML report of a sweep (template: sweep.html).
+pub fn write_sweep_report(path: &Path, r: &SweepReport) -> Result<(), String> {
+    let strs = |v: &[String]| format!("[{}]", v.iter().map(|s| js(s)).collect::<Vec<_>>().join(","));
+    // parameter values as written (0.455, 3), not rounded
+    let exact = |v: &[f64]| format!("[{}]", v.iter().map(|x| if x.is_finite() { x.to_string() } else { "null".into() }).collect::<Vec<_>>().join(","));
+    let rows = |v: &[Vec<f64>], d: usize| format!("[{}]", v.iter().map(|x| nums(x.iter().copied(), d)).collect::<Vec<_>>().join(","));
+    let mut d = String::from("{");
+    let _ = write!(d, "\"strategy\":{},\"description\":{},\"names\":{},\"grid\":{},", js(r.strategy), js(r.description), strs(&r.names.iter().map(|s| s.to_string()).collect::<Vec<_>>()), js(&r.grid));
+    let _ = write!(d, "\"default\":{},\"default_text\":{},", r.default.map_or(-1, |k| k as i64), js(&r.default_text));
+    let _ = write!(d, "\"periods\":{},\"starts\":{},", strs(&r.periods), strs(&r.starts));
+    let _ = write!(d, "\"values\":[{}],", r.values.iter().map(|v| exact(v)).collect::<Vec<_>>().join(","));
+    let _ = write!(d, "\"sharpe\":{},\"all\":{},", rows(&r.sharpe, 5), nums(r.all.iter().copied(), 5));
+    let _ = write!(d, "\"up\":[{}],\"trades\":[{}],", r.up.iter().map(u32::to_string).collect::<Vec<_>>().join(","), r.trades.iter().map(u64::to_string).collect::<Vec<_>>().join(","));
+    let _ = write!(d, "\"markets\":{},\"first\":{},\"last\":{},", strs(&r.markets), js(&r.first), js(&r.last));
+    let sk: Vec<String> = r.skipped.iter().map(|(m, w)| format!("[{},{}]", js(m), js(w))).collect();
+    let _ = write!(d, "\"skipped\":[{}],\"notes\":{},", sk.join(","), strs(&r.notes));
+    let _ = write!(d, "\"months\":{},", strs(&r.months));
+    let cv: Vec<String> = r.curves.iter().map(|(k, v)| format!("{{\"k\":{},\"v\":{}}}", k, nums(v.iter().copied(), 3))).collect();
+    let _ = write!(d, "\"curves\":[{}],\"grid_curve\":{}}}", cv.join(","), nums(r.grid_curve.iter().copied(), 3));
+    write(path, &include_str!("sweep.html").replace("/*CSS*/", include_str!("report.css")).replace("/*DATA*/null", &d))
 }
