@@ -1,3 +1,7 @@
 results/
 source/target/
-data/
+
+# Price data stays local; only the empty folders are kept.
+data/**
+!data/*/
+!data/**/.gitkeep
